@@ -16,7 +16,7 @@ def collect():
         raise RuntimeError('Tkinter imports but its extension or Tcl/Tk data files are missing.')
     binaries=[(str(extension),'.')]
     dlls={}
-    for directory in [extension.parent,Path(sys.base_prefix)/'DLLs',Path(sys.base_prefix)]:
+    for directory in [extension.parent,Path(sys.base_prefix)/'DLLs',Path(sys.base_prefix)/'Library'/'bin',Path(sys.base_prefix)]:
         if directory.is_dir():
             for path in directory.glob('*.dll'):
                 if path.name.lower().startswith(('tcl8','tk8','tcl9','tk9')):dlls.setdefault(path.name.lower(),path.resolve())

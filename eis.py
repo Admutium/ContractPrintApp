@@ -2,12 +2,20 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 from urllib.error import HTTPError, URLError
-import re, time
+import re, time, ssl, sys
 from core import clean, text, normalized_label, decimal
 
 MAX_BYTES=20*1024*1024
+EIS_WAIT_SECONDS=45
+EIS_HELP='Откройте извещение в браузере, сохраните готовую печатную форму (Ctrl+S) и выберите «Загрузить извещение HTML».'
+
+def access_error():
+    return ValueError('ЕИС ограничила автоматическую загрузку. '+EIS_HELP)
+
+def slow_error():
+    return ValueError('ЕИС не ответила вовремя. '+EIS_HELP)
 @dataclass
 class Notice:
     number: str=''
@@ -46,6 +54,9 @@ def parse_notice(raw, expected='', source='', trusted_number=''):
         except UnicodeDecodeError:decoded=raw
         root=html.fromstring(decoded,parser=html.HTMLParser(no_network=True))
     except Exception as e:raise ValueError('Не удалось прочитать HTML извещения.') from e
+    page_headings=' '.join(text(node) for node in root.xpath('//title|//h1'))
+    if re.search(r'проверка (?:доступа|браузера|безопасности)|доступ (?:ограничен|запрещ[её]н)|подтвердите,? что вы не робот|just a moment|checking your browser|access denied|request blocked', page_headings, re.I):
+        raise access_error()
     for e in root.xpath('//script|//style'):e.drop_tree()
     body=text(root)
     rows=[]
@@ -162,7 +173,23 @@ def parse_notice(raw, expected='', source='', trusted_number=''):
     return result
 
 def load_notice(path,expected):
-    return parse_notice(Path(path).read_bytes(),expected,source=str(path))
+    with Path(path).open('rb') as file:
+        raw=file.read(MAX_BYTES+1)
+    return parse_notice(raw,expected,source=str(path))
+
+def find_saved_notice(contract_path,number):
+    if not contract_path or not re.fullmatch(r'\d{19}',number):return None
+    contract=Path(contract_path)
+    # Search only the contract's own directory, using explicit notice filenames.
+    names=(f'Извещение ЕИС {number}.html',f'02 Извещение ЕИС {number}.html',
+           f'Извещение ЕИС {number}.htm',f'notice-{number}.html')
+    for name in names:
+        candidate=contract.with_name(name)
+        try:
+            if candidate==contract or candidate.is_symlink() or not candidate.is_file():continue
+            return load_notice(candidate,number)
+        except (ValueError,OSError):continue
+    return None
 
 class EISRedirect(HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):
@@ -171,21 +198,52 @@ class EISRedirect(HTTPRedirectHandler):
             raise ValueError('ЕИС перенаправила запрос на другой адрес. Откройте извещение в браузере.')
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 
+def eis_https_handler():
+    # Keep certificate and hostname verification on. Windows can use its native
+    # trust store and build the server's chain using locally trusted certificates.
+    if sys.platform=='win32':
+        try:
+            from truststore import SSLContext
+        except ImportError:
+            pass
+        else:
+            return HTTPSHandler(context=SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    return HTTPSHandler(context=ssl.create_default_context())
+
+def tls_error(error):
+    if isinstance(error,ssl.SSLCertVerificationError) or getattr(error,'winerror',None) in (-2146762487,-2146762486,-2146762481,-2146762495):
+        return ValueError('Не удалось проверить сертификат ЕИС. Проверьте код ошибки в браузере и доверие к официальным сертификатам Минцифры в Windows. Проверка TLS не отключена.')
+    return ValueError('Не удалось установить защищённое соединение с ЕИС (TLS). Проверьте настройки Windows или обратитесь к администратору.')
+
 def fetch_notice(number):
     url=notice_url(number);start=time.monotonic()
     try:
-        with build_opener(EISRedirect()).open(Request(url,headers={'User-Agent':'ContractPrintApp/1.14.2','Accept':'text/html'}),timeout=15) as response:
+        # Wait for the ordinary response only; no automatic retry or challenge handling.
+        with build_opener(EISRedirect(),eis_https_handler()).open(Request(url,headers={'User-Agent':'ContractPrintApp','Accept':'text/html'}),timeout=EIS_WAIT_SECONDS) as response:
+            if time.monotonic()-start>=EIS_WAIT_SECONDS:raise slow_error()
             content_type=response.headers.get_content_type()
-            if content_type not in ('text/html','application/xhtml+xml'):raise ValueError('ЕИС вернула документ другого типа. Загрузите HTML извещения вручную.')
+            if content_type not in ('text/html','application/xhtml+xml'):
+                raise ValueError('ЕИС вернула документ другого типа. '+EIS_HELP)
             chunks=[];length=0
+            read=getattr(response,'read1',None) or response.read
             while True:
-                if time.monotonic()-start>30:raise ValueError('ЕИС не ответила вовремя. Попробуйте позже или загрузите HTML извещения.')
-                chunk=response.read(65536)
+                chunk=read(min(65536,MAX_BYTES-length+1))
+                if time.monotonic()-start>=EIS_WAIT_SECONDS:raise slow_error()
                 if not chunk:break
                 chunks.append(chunk);length+=len(chunk)
                 if length>MAX_BYTES:raise ValueError('Ответ ЕИС больше 20 МБ.')
             final_url=response.geturl()
-            final_number=parse_qs(urlparse(final_url).query).get('regNumber',[''])[0]
+            target=urlparse(final_url)
+            final_number=number if (target.path==urlparse(url).path and
+                parse_qs(target.query).get('regNumber')==[number]) else ''
             return parse_notice(b''.join(chunks),number,source=final_url,trusted_number=final_number)
-    except HTTPError as e:raise ValueError(f'ЕИС недоступна (HTTP {e.code}). Откройте извещение в браузере и загрузите сохранённый HTML.') from e
-    except (URLError,TimeoutError,OSError) as e:raise ValueError('Не удалось подключиться к ЕИС. Проверьте интернет или загрузите сохранённый HTML извещения.') from e
+    except HTTPError as e:
+        if e.code in (401,403,429):raise access_error() from e
+        raise ValueError(f'ЕИС недоступна (HTTP {e.code}). '+EIS_HELP) from e
+    except TimeoutError as e:raise slow_error() from e
+    except ssl.SSLError as e:raise tls_error(e) from e
+    except URLError as e:
+        if isinstance(e.reason,ssl.SSLError):raise tls_error(e.reason) from e
+        if isinstance(e.reason,TimeoutError):raise slow_error() from e
+        raise ValueError('Не удалось подключиться к ЕИС. '+EIS_HELP) from e
+    except OSError as e:raise ValueError('Не удалось подключиться к ЕИС. '+EIS_HELP) from e

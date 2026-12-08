@@ -45,8 +45,8 @@ class Application(PaymentUI,AutoEIS,UpdateUI,QuantityPanel,Editing,Workflow,Prev
         self.enrichment_buttons=[]
         for label,cmd in [('Получить из ЕИС',self.eis_click),('Сроки из Word',self.delivery_dialog)]:
             b=ttk.Button(enrichment,text=label,command=cmd);b.pack(side='left',padx=(0,6));b.state(['disabled']);self.enrichment_buttons.append(b)
-        more=ttk.Menubutton(enrichment,text='ЕИС ▾');more.pack(side='left',padx=4)
-        menu=tk.Menu(more,tearoff=0);menu.add_command(label='Загрузить извещение HTML',command=self.notice_dialog);menu.add_command(label='Открыть извещение в браузере',command=self.open_eis);more.configure(menu=menu)
+        for label,cmd in [('Открыть извещение в браузере',self.open_eis),('Загрузить извещение HTML',self.notice_dialog)]:
+            b=ttk.Button(enrichment,text=label,command=cmd);b.pack(side='left',padx=(0,6));b.state(['disabled']);self.enrichment_buttons.append(b)
         self.eis_source=tk.StringVar(value='ЕИС загрузится автоматически через секунду после открытия контракта.')
         ttk.Label(root,textvariable=self.eis_source,padding=(16,0,16,5),wraplength=1100).pack(fill='x')
         self.workspace=ttk.Panedwindow(root,orient='horizontal');self.workspace.pack(fill='both',expand=True,padx=12)
@@ -409,7 +409,7 @@ class Application(PaymentUI,AutoEIS,UpdateUI,QuantityPanel,Editing,Workflow,Prev
         if confirm and self.contract and not messagebox.askyesno('Сброс','Сбросить все данные текущего контракта?',parent=self.root):return
         self.cancel_auto_eis()
         self.reset_payment()
-        self._notice_snapshot=None;self._quantity_key=None;self._history=[];self.contract=None;self.clear_preview();self.original_inn='';self.source_name='';self.eis_info='';self.eis_source.set('ЕИС загрузится автоматически через секунду после открытия контракта.')
+        self._notice_snapshot=None;self._quantity_key=None;self._history=[];self.contract=None;self._contract_html_path=None;self.clear_preview();self.original_inn='';self.source_name='';self.eis_info='';self.eis_source.set('ЕИС загрузится автоматически через секунду после открытия контракта.')
         for k,v in self.v.items():v.set('')
         self.v['concluded'].set('Нет');self.v['created_date'].set(datetime.now().strftime('%d.%m.%Y'));self.v['delivery_mode'].set('Пустые поля');self.v['day_type'].set('календарных');self.v['reduction_basis'].set('По НМЦК и цене контракта');self.v['etp'].set(ETPS[0]);self.manual.set(False);self.increased.set(False);self.custom_name.set(False);self.include_note.set(False)
         self.note.delete('1.0','end');self.note.edit_reset();self.tree.delete(*self.tree.get_children());self.controls();self.update_name();self.reduction_text.set('Снижение: заполните НМЦК или введите процент вручную.');self.status.set('Карточка сброшена. Сохранённые PDF не удалены.');self.book.select(0)
@@ -421,13 +421,28 @@ class Application(PaymentUI,AutoEIS,UpdateUI,QuantityPanel,Editing,Workflow,Prev
         paths=self.root.tk.splitlist(event.data)
         if len(paths)!=1:messagebox.showinfo('Загрузка','Перетащите один HTML, DOC или DOCX.');return
         if Path(paths[0]).suffix.lower() in ('.doc','.docx'):self.delivery_dialog(paths[0])
-        else:self.load(paths[0])
-    def load(self,path):
+        else:self.load(paths[0], allow_notice=True)
+    def load(self,path, *, allow_notice=False):
         if not self.guard():return
         try:c=parse(path,self.firms)
-        except Exception as e:messagebox.showerror('Не удалось прочитать HTML',str(e));return
+        except Exception as e:
+            if allow_notice and Path(path).suffix.lower() in ('.html','.htm'):
+                from eis import load_notice
+                try:notice=load_notice(path,'')
+                except (ValueError,OSError):pass
+                else:
+                    if not self.contract:
+                        messagebox.showinfo('Извещение','Сначала загрузите HTML контракта, затем перетащите его извещение.',parent=self.root)
+                        return
+                    if notice.number!=self.v['notice'].get().strip():
+                        messagebox.showerror('Извещение','Номер извещения в файле не совпадает с текущим контрактом. Данные не изменены.',parent=self.root)
+                        return
+                    self.cancel_auto_eis(clear_baseline=False)
+                    self.review_notice(notice)
+                    return
+            messagebox.showerror('Не удалось прочитать HTML',str(e));return
         if not self.confirm_replace():return
-        self.reset();self.contract=c;self.original_inn=c.inn;self.source_name=Path(path).name
+        self.reset();self.contract=c;self._contract_html_path=Path(path).absolute();self.original_inn=c.inn;self.source_name=Path(path).name
         c.customer=self.settings.get('customer_names',{}).get(c.customer_inn,c.customer)
         for k in ('supplier','supplier_full','inn','number','notice','ikz','procurement_method','customer','customer_full','subject','contact','phone','email','address','end','total'):self.v[k].set(getattr(c,k))
         if c.unknown:

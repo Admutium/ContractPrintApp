@@ -1,5 +1,7 @@
 """Auto-enrichment timing, stale replies and manual edit protection."""
 import queue
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import tkinter as tk
 import unittest
 from unittest.mock import patch
@@ -89,9 +91,39 @@ class AutoEISTests(unittest.TestCase):
         c=Card();c.v['nmck'].set('25')
         args=c.fetch(error=ValueError('offline'));c.finish_auto_notice(*args)
         self.assertEqual(c.v['nmck'].get(),'25');self.assertFalse(c.busy)
-        self.assertIn('Повторить',c.eis_source.get())
+        self.assertIn('offline',c.eis_source.get())
         args=c.fetch(Notice(number=NUMBER,values={'nmck':None,'ikz':''}));c.finish_auto_notice(*args)
         self.assertEqual(c.v['nmck'].get(),'25')
+
+    def test_realistic_local_pair_and_explicit_online_request(self):
+        from test_eis_customer_quantity import form
+        with TemporaryDirectory() as folder:
+            contract=Path(folder)/'contract.html'
+            notice=contract.with_name(f'Извещение ЕИС {NUMBER}.html')
+            notice.write_bytes(form([('Example','1')]))
+            c=Card();c._contract_html_path=contract
+            with patch('auto_eis.fetch_notice') as net:
+                c.schedule_auto_eis();c.root.fire(c._eis_job)
+                c.finish_auto_notice(*c.reply())
+                net.assert_not_called()
+            self.assertEqual(c.v['nmck'].get(),'100')
+            self.assertIn('Сохранённый HTML',c.eis_source.get())
+            with patch('auto_eis.fetch_notice',return_value=Notice(number=NUMBER)) as net:
+                c.start_eis_request(online_only=True);c.finish_auto_notice(*c.reply())
+                net.assert_called_once_with(NUMBER)
+
+    def test_local_keeps_filled_fields_and_mismatch_uses_normal_network(self):
+        from test_eis_customer_quantity import form
+        with TemporaryDirectory() as folder:
+            c=Card();c._contract_html_path=Path(folder)/'contract.html';c.v['nmck'].set('25')
+            p=c._contract_html_path.with_name(f'Извещение ЕИС {NUMBER}.html')
+            p.write_bytes(form([('Example','1')]))
+            with patch('auto_eis.fetch_notice') as net:
+                c.schedule_auto_eis();c.root.fire(c._eis_job);c.finish_auto_notice(*c.reply());net.assert_not_called()
+            self.assertEqual(c.v['nmck'].get(),'25')
+            p.write_bytes(p.read_bytes().replace(NUMBER.encode(),b'1'*19))
+            with patch('auto_eis.fetch_notice',return_value=Notice(number=NUMBER)) as net:
+                c.schedule_auto_eis();c.root.fire(c._eis_job);c.finish_auto_notice(*c.reply());net.assert_called_once_with(NUMBER)
 
     def test_auto_reply_does_not_release_printing_busy_state(self):
         from app import Application

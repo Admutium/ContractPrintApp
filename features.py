@@ -130,13 +130,15 @@ class Features:
 
     def eis_click(self):
         if not self.need():return
-        self.start_eis_request()
+        self.start_eis_request(online_only=True)
 
     def notice_dialog(self):
         if not self.need():return
-        self.cancel_auto_eis(clear_baseline=False)
-        path=filedialog.askopenfilename(title='Печатная форма извещения ЕИС',filetypes=[('HTML извещения','*.html *.htm')])
+        downloads=Path.home()/'Downloads'
+        options={'initialdir':str(downloads)} if downloads.is_dir() else {}
+        path=filedialog.askopenfilename(parent=self.root,title='Печатная форма извещения ЕИС',filetypes=[('HTML извещения','*.html *.htm')],**options)
         if not path:return
+        self.cancel_auto_eis(clear_baseline=False)
         try:
             number=self.v['notice'].get().strip();notice_url(number)
             self.review_notice(load_notice(path,number))
