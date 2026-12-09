@@ -46,12 +46,18 @@ def read_amount(value):
     try:return str(decimal(match.group(1),allow_blank=False))
     except ValueError:return None
 
-def parse_notice(raw, expected='', source='', trusted_number=''):
+def parse_notice(raw, expected='', source='', trusted_number='', charset=None):
     from lxml import html
     if len(raw)>MAX_BYTES:raise ValueError('Извещение больше 20 МБ.')
     try:
-        try:decoded=raw.decode('utf-8-sig')
-        except UnicodeDecodeError:decoded=raw
+        decoded=raw
+        encodings=('utf-8-sig',) if raw.startswith(b'\xef\xbb\xbf') or not charset else (charset,'utf-8-sig')
+        for encoding in encodings:
+            try:
+                decoded=raw.decode(encoding)
+                break
+            except (LookupError,UnicodeError):
+                continue
         root=html.fromstring(decoded,parser=html.HTMLParser(no_network=True))
     except Exception as e:raise ValueError('Не удалось прочитать HTML извещения.') from e
     page_headings=' '.join(text(node) for node in root.xpath('//title|//h1'))
@@ -100,8 +106,8 @@ def parse_notice(raw, expected='', source='', trusted_number=''):
     if not number:raise ValueError('Номер извещения в HTML не найден. Нужна полная печатная форма извещения с номером закупки.')
     result=Notice(number=number,source=source)
     from dataclasses import asdict
-    from payment_data import parse_payment_html
-    result.payment=asdict(parse_payment_html(raw,source or 'Извещение ЕИС'))
+    from payment_data import parse_payment_document
+    result.payment=asdict(parse_payment_document(root,source or 'Извещение ЕИС'))
     ikzs=[]
     amounts={'nmck':[], 'initial_units':[], 'maximum':[]};flags={'smp':[],'life':[]};platforms=[]
     seen_flags=set()
@@ -150,7 +156,11 @@ def parse_notice(raw, expected='', source='', trusted_number=''):
         if len(unique)==1:result.values[key]=unique.pop()
         elif len(unique)>1:result.warnings.append('Противоречивые значения '+key+'. Проверьте извещение.')
     if len(set(platforms))==1:result.values['etp']=platforms[0]
-    if not result.values:raise ValueError('Поля извещения не распознаны. Возможно, вместо печатной формы получена страница ошибки или проверки доступа.')
+    if not result.values:
+        message='Поля извещения не распознаны.'
+        if source.startswith('https://'):
+            message='В ответе ЕИС нет полей печатной формы извещения. '+EIS_HELP
+        raise ValueError(message)
     normalized=normalized_label(body)
     complete=(b'</html>' in raw.lower() and
         all(re.search(pattern,normalized) for pattern in
@@ -236,7 +246,8 @@ def fetch_notice(number):
             target=urlparse(final_url)
             final_number=number if (target.path==urlparse(url).path and
                 parse_qs(target.query).get('regNumber')==[number]) else ''
-            return parse_notice(b''.join(chunks),number,source=final_url,trusted_number=final_number)
+            return parse_notice(b''.join(chunks),number,source=final_url,trusted_number=final_number,
+                                charset=response.headers.get_content_charset())
     except HTTPError as e:
         if e.code in (401,403,429):raise access_error() from e
         raise ValueError(f'ЕИС недоступна (HTTP {e.code}). '+EIS_HELP) from e

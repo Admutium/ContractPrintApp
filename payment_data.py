@@ -203,6 +203,10 @@ def parse_payment_html(raw,source='HTML'):
     except UnicodeDecodeError:decoded=raw
     root=html.fromstring(decoded,parser=html.HTMLParser(no_network=True))
     for e in root.xpath('//script|//style'):e.drop_tree()
+    return parse_payment_document(root,source)
+
+
+def parse_payment_document(root,source):
     rows=[]
     for row in root.xpath('//tr[not(.//tr)]|//p[not(ancestor::tr)]|//h2[not(ancestor::tr)]|//h3[not(ancestor::tr)]|//h4[not(ancestor::tr)]'):
         if row.tag!='tr':
